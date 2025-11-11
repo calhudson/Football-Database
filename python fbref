@@ -1,0 +1,35 @@
+import requests
+from bs4 import BeautifulSoup, Comment
+import pandas as pd
+import time
+
+def fetch_fbref_table(url, table_id):
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+                      ' AppleWebKit/537.36 (KHTML, like Gecko)'
+                      ' Chrome/91.0.4472.124 Safari/537.36'
+    }
+    response = requests.get(url, headers=headers)
+    if response.status_code != 200:
+        raise Exception(f"Error fetching page: status code {response.status_code}")
+    soup = BeautifulSoup(response.text, 'html.parser')
+    # FBref sometimes hides tables inside HTML comments
+    comments = soup.find_all(string=lambda text: isinstance(text, Comment))
+    for comment in comments:
+        if table_id in comment:
+            comment_soup = BeautifulSoup(comment, 'html.parser')
+            target_div = comment_soup.find(id=table_id)
+            if target_div is not None:
+                df = pd.read_html(str(target_div))[0]
+                return df
+    # If we get here – table not found
+    raise Exception(f"Table with id '{table_id}' not found on page")
+
+if __name__ == "__main__":
+    league_url = "https://fbref.com/en/comps/73/USL-Championship-Stats"
+    # Example: standard stats table id might be "stats_standard"
+    table_id = "stats_standard"  # you will need to inspect and confirm the id
+    df_stats = fetch_fbref_table(league_url, table_id)
+    print(df_stats.head())
+    # pause between requests if you extend this
+    time.sleep(5)
