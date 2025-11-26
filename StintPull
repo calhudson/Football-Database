@@ -1,0 +1,185 @@
+import requests
+from bs4 import BeautifulSoup
+import pandas as pd
+
+# -------------------------------
+# Helpers
+# -------------------------------
+
+def parse_minute(raw):
+    """Convert '45+2' or '90+3' to an integer minute."""
+    if not raw:
+        return 0
+    raw = raw.replace("'", "").strip()
+    if "+" in raw:
+        base, extra = raw.split("+")
+        return int(base) + int(extra)
+    try:
+        return int(raw)
+    except:
+        return 0
+
+# -------------------------------
+# Scraper
+# -------------------------------
+
+def scrape_fbref_match(url):
+    """Scrape lineups, goals, cards, and substitutions from an FBref match page."""
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        )
+    }
+    r = requests.get(url, headers=headers)
+    if r.status_code != 200:
+        raise Exception(f"Failed to fetch page: status {r.status_code}")
+
+    # Un-comment HTML (lineups & events are often hidden in comments)
+    html = r.text.replace("<!--", "").replace("-->", "")
+    soup = BeautifulSoup(html, "html.parser")
+
+    match = {
+        "lineups": {"home": [], "away": []},
+        "goals": [],
+        "cards": [],
+        "substitutions": [],
+        "teams": {},
+        "match_duration": 90
+    }
+
+    # -----------------------------
+    # Team names
+    # -----------------------------
+    title_tag = soup.find("h1")
+    if title_tag:
+        title_text = title_tag.get_text(strip=True).replace("Match Report", "")
+        if "vs" in title_text:
+            home, away = map(str.strip, title_text.split("vs"))
+            match["teams"]["home"] = home
+            match["teams"]["away"] = away
+    else:
+        match["teams"]["home"] = "Home"
+        match["teams"]["away"] = "Away"
+
+    # -----------------------------
+    # Lineups
+    # -----------------------------
+    lineup_tables = soup.find_all("table")
+    for table in lineup_tables:
+        table_id = table.get("id", "")
+        if "lineups" in table_id.lower() or "starting" in table_id.lower():
+            team = "home" if match["teams"]["home"].lower() in table_id.lower() else "away"
+            for row in table.find_all("tr"):
+                if row.has_attr("data-player-id"):
+                    try:
+                        pid = int(row["data-player-id"])
+                        match["lineups"][team].append(pid)
+                    except:
+                        continue
+
+    # -----------------------------
+    # Events (goals/cards/subs)
+    # -----------------------------
+    # FBref USL pages often store events in tables with id starting "match_events"
+    for table in soup.find_all("table"):
+        tid = table.get("id", "")
+        if "match_events" in tid.lower():
+            for row in table.find_all("tr"):
+                minute_raw = row.find("th")
+                minute = parse_minute(minute_raw.text if minute_raw else "")
+                cells = row.find_all("td")
+                if not cells:
+                    continue
+                for cell in cells:
+                    cls = cell.get("class", [])
+                    text = cell.get_text(strip=True).lower()
+                    # goal
+                    if "goal" in text:
+                        team = "home" if "home" in cls else "away"
+                        match["goals"].append({"minute": minute, "team": team})
+                    # yellow/red cards
+                    if "yellow" in text or "red" in text:
+                        team = "home" if "home" in cls else "away"
+                        match["cards"].append({
+                            "minute": minute,
+                            "team": team,
+                            "player": None,  # FBref often lacks ID here
+                            "card": "yellow" if "yellow" in text else "red"
+                        })
+                    # substitution
+                    if "substitution" in text:
+                        team = "home" if "home" in cls else "away"
+                        match["substitutions"].append({
+                            "minute": minute,
+                            "team": team,
+                            "player_out": None,
+                            "player_in": None
+                        })
+
+    return match
+
+# -------------------------------
+# Build stints
+# -------------------------------
+
+def build_stints(match):
+    """Build stint table from parsed match data."""
+    events = []
+    for g in match.get("goals", []):
+        events.append({"minute": g["minute"], "type": "goal", "team": g["team"], "detail": g})
+    for c in match.get("cards", []):
+        events.append({"minute": c["minute"], "type": "card", "team": c["team"], "detail": c})
+    for s in match.get("substitutions", []):
+        events.append({"minute": s["minute"], "type": "sub", "team": s["team"], "detail": s})
+
+    events = sorted(events, key=lambda x: x["minute"])
+
+    current_players = {
+        "home": set(match["lineups"].get("home", [])),
+        "away": set(match["lineups"].get("away", []))
+    }
+
+    stints = []
+    last_minute = 0
+    goal_diff = 0
+    yellow_diff = 0
+    red_diff = 0
+
+    for ev in events:
+        minute = ev["minute"]
+        stints.append({
+            "start_minute": last_minute,
+            "end_minute": minute,
+            "players_on_pitch_home": list(current_players["home"]),
+            "players_on_pitch_away": list(current_players["away"]),
+            "goal_diff": goal_diff,
+            "yellow_diff": yellow_diff,
+            "red_diff": red_diff
+        })
+
+        if ev["type"] == "goal":
+            goal_diff += 1 if ev["team"] == "home" else -1
+        elif ev["type"] == "card":
+            card = ev["detail"]["card"]
+            if card == "yellow":
+                yellow_diff += 1 if ev["team"] == "home" else -1
+            else:
+                red_diff += 1 if ev["team"] == "home" else -1
+        # substitutions ignored for IDs if unavailable
+
+        last_minute = minute
+
+    stints.append({
+        "start_minute": last_minute,
+        "end_minute": match.get("match_duration", 90),
+        "players_on_pitch_home": list(current_players["home"]),
+        "players_on_pitch_away": list(current_players["away"]),
+        "goal_diff": goal_diff,
+        "yellow_diff": yellow_diff,
+        "red_diff": red_diff
+    })
+
+    return pd.DataFrame(stints)
